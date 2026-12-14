@@ -150,15 +150,26 @@ pub fn normalize_span(
     )
     .or_else(|| infer_provider_from_model(effective_model.as_deref()));
 
-    let (raw_input_tokens, raw_input_key) = get_u64_with_key(
-        &merged,
+    let claude_code_span = span.name.starts_with("claude_code.");
+    let input_usage = |keys: &[&'static str], bare_key: &'static str| {
+        let value = get_u64_with_key(&merged, keys);
+        if value.1.is_some() || !claude_code_span {
+            value
+        } else {
+            get_u64_with_key(&merged, &[bare_key])
+        }
+    };
+
+    let (raw_input_tokens, raw_input_key) = input_usage(
         &[
             "gen_ai.usage.input_tokens",
             "gen_ai.usage.prompt_tokens",
             "llm.token_count.prompt",
             "ai.usage.promptTokens",
             "ai.usage.inputTokens",
+            "anthropic.usage.input_tokens",
         ],
+        "input_tokens",
     );
     let raw_output_tokens = get_u64(
         &merged,
@@ -170,14 +181,15 @@ pub fn normalize_span(
             "ai.usage.outputTokens",
         ],
     );
-    let cache_read_tokens = get_u64(
-        &merged,
+    let (cache_read_tokens, _) = input_usage(
         &[
             "gen_ai.usage.cache_read.input_tokens",
             "gen_ai.usage.cache_read_input_tokens",
             "llm.token_count.prompt_details.cache_read",
             "ai.usage.cachedInputTokens",
+            "anthropic.usage.cache_read_input_tokens",
         ],
+        "cache_read_input_tokens",
     );
     let cache_write_1h_tokens = get_u64(
         &merged,
@@ -193,14 +205,15 @@ pub fn normalize_span(
             "anthropic.usage.cache_creation.ephemeral_5m_input_tokens",
         ],
     );
-    let cache_write_tokens_attr = get_u64(
-        &merged,
+    let (cache_write_tokens_attr, _) = input_usage(
         &[
             "gen_ai.usage.cache_creation.input_tokens",
             "gen_ai.usage.cache_creation_input_tokens",
             "gen_ai.usage.cache_write.input_tokens",
             "llm.token_count.prompt_details.cache_write",
+            "anthropic.usage.cache_creation_input_tokens",
         ],
+        "cache_creation_input_tokens",
     );
     let cache_write_tokens =
         cache_write_tokens_attr.max(cache_write_1h_tokens.saturating_add(cache_write_5m_tokens));
@@ -215,44 +228,18 @@ pub fn normalize_span(
         ],
     );
 
-    // Amendment 4 input-token inclusive vs. exclusive precedence:
-    // 1. raw_in < cr + cw -> exclusive
-    // 2. explicitly inclusive convention (llm.token_count.prompt, ai.usage.inputTokens, ai.usage.promptTokens) -> inclusive
-    // 3. provider "anthropic" or claude* model -> exclusive (total_input = raw_in + cr + cw)
-    // 4. else -> inclusive (uncached = raw_in - cr - cw)
-    let cr = cache_read_tokens;
-    let cw = cache_write_tokens;
-    let is_explicitly_inclusive = matches!(
+    // Standard OTel input is inclusive; raw Anthropic usage counts only
+    // uncached input. Keep support for legacy exporters whose reported input
+    // is smaller than their cache subtotals.
+    let cached = cache_read_tokens.saturating_add(cache_write_tokens);
+    let raw_is_exclusive = matches!(
         raw_input_key,
-        Some("llm.token_count.prompt" | "ai.usage.inputTokens" | "ai.usage.promptTokens")
+        Some("anthropic.usage.input_tokens" | "input_tokens")
     );
-    let is_anthropic = provider
-        .as_deref()
-        .is_some_and(|p| PricingEngine::map_provider_id(p) == Some("anthropic"))
-        || effective_model
-            .as_deref()
-            .is_some_and(|m| m.to_ascii_lowercase().contains("claude"));
-
-    let (input_tokens, uncached_input_tokens) = if raw_input_tokens < cr.saturating_add(cw) {
-        (
-            raw_input_tokens.saturating_add(cr).saturating_add(cw),
-            raw_input_tokens,
-        )
-    } else if is_explicitly_inclusive {
-        (
-            raw_input_tokens,
-            raw_input_tokens.saturating_sub(cr.saturating_add(cw)),
-        )
-    } else if is_anthropic && (cr > 0 || cw > 0) {
-        (
-            raw_input_tokens.saturating_add(cr).saturating_add(cw),
-            raw_input_tokens,
-        )
+    let (input_tokens, uncached_input_tokens) = if raw_is_exclusive || raw_input_tokens < cached {
+        (raw_input_tokens.saturating_add(cached), raw_input_tokens)
     } else {
-        (
-            raw_input_tokens,
-            raw_input_tokens.saturating_sub(cr.saturating_add(cw)),
-        )
+        (raw_input_tokens, raw_input_tokens - cached)
     };
 
     let output_tokens = if raw_output_tokens < reasoning_tokens {
@@ -1283,16 +1270,107 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_2026_otel_anthropic_exclusive_accounting() {
+    fn otel_anthropic_input_includes_cache_tokens() {
         let engine = PricingEngine::new();
-        // Anthropic reports input_tokens = uncached even when raw_in >= cr + cw!
+        for (raw, total, uncached) in [
+            (20_000, 20_000, 3_000),
+            (17_000, 17_000, 0),
+            (3_000, 20_000, 3_000),
+        ] {
+            let span = base_span(
+                "chat claude-sonnet-4-5",
+                vec![
+                    kv_str("gen_ai.provider.name", "anthropic"),
+                    kv_str("gen_ai.request.model", "claude-sonnet-4-5"),
+                    kv_int("gen_ai.usage.input_tokens", raw),
+                    kv_int("gen_ai.usage.cache_read.input_tokens", 12_000),
+                    kv_int("gen_ai.usage.cache_creation.input_tokens", 5_000),
+                ],
+            );
+            let ns = normalize_span(&span, &[], "", "", &[], &engine, 100).unwrap();
+            assert_eq!(
+                (ns.input_tokens, ns.uncached_input_tokens),
+                (total, uncached),
+                "input={raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn reads_raw_anthropic_input_keys_without_double_counting_canonical_keys() {
+        let engine = PricingEngine::new();
+        for (name, prefix) in [
+            ("chat claude-sonnet-4-5", "anthropic.usage."),
+            ("claude_code.api_request", ""),
+        ] {
+            let bare = vec![
+                kv_str("gen_ai.request.model", "claude-sonnet-4-5"),
+                kv_int(&format!("{prefix}input_tokens"), 18_000),
+                kv_int(&format!("{prefix}cache_read_input_tokens"), 12_000),
+                kv_int(&format!("{prefix}cache_creation_input_tokens"), 5_000),
+            ];
+            let mut span = base_span(name, bare);
+            let ns = normalize_span(&span, &[], "", "", &[], &engine, 100).unwrap();
+            assert_eq!(
+                (ns.input_tokens, ns.uncached_input_tokens),
+                (35_000, 18_000),
+                "{name}"
+            );
+            span.attributes
+                .push(kv_int("gen_ai.usage.input_tokens", 35_000));
+            let ns = normalize_span(&span, &[], "", "", &[], &engine, 100).unwrap();
+            assert_eq!(
+                (ns.input_tokens, ns.uncached_input_tokens),
+                (35_000, 18_000),
+                "{name} with canonical input"
+            );
+        }
+
+        let span = base_span(
+            "chat claude-sonnet-4-5",
+            vec![
+                kv_str("gen_ai.request.model", "claude-sonnet-4-5"),
+                kv_int("input_tokens", 18_000),
+                kv_int("cache_read_input_tokens", 12_000),
+                kv_int("cache_creation_input_tokens", 5_000),
+            ],
+        );
+        let ns = normalize_span(&span, &[], "", "", &[], &engine, 100).unwrap();
+        assert_eq!((ns.input_tokens, ns.uncached_input_tokens), (0, 0));
+    }
+
+    #[test]
+    fn cached_demo_spans_use_inclusive_otel_counts() {
+        let engine = PricingEngine::new();
+        let mut cached: Vec<_> = crate::demo::generate_demo_spans(&engine)
+            .into_iter()
+            .filter(|span| span.provider.as_deref() == Some("anthropic"))
+            .filter(|span| span.cache_read_tokens > 0 || span.cache_write_tokens > 0)
+            .map(|span| {
+                let attr = span
+                    .attributes
+                    .iter()
+                    .find(|attr| attr.key == "gen_ai.usage.input_tokens")
+                    .unwrap();
+                let reported = attr.value_text.parse::<u64>().unwrap();
+                assert_eq!(reported, span.input_tokens);
+                (span.input_tokens, span.uncached_input_tokens)
+            })
+            .collect();
+        cached.sort_unstable();
+        assert_eq!(cached, vec![(13_440, 640), (15_650, 1_450), (17_220, 820)]);
+    }
+
+    #[test]
+    fn normalizes_2026_otel_anthropic_inclusive_accounting() {
+        let engine = PricingEngine::new();
         let span = base_span(
             "chat claude-sonnet-4-5",
             vec![
                 kv_str("gen_ai.operation.name", "chat"),
                 kv_str("gen_ai.provider.name", "anthropic"),
                 kv_str("gen_ai.request.model", "claude-sonnet-4-5"),
-                kv_int("gen_ai.usage.input_tokens", 10_000),
+                kv_int("gen_ai.usage.input_tokens", 16_000),
                 kv_int("gen_ai.usage.cache_read.input_tokens", 4_000),
                 kv_int("gen_ai.usage.cache_creation.input_tokens", 2_000),
                 kv_int("gen_ai.usage.output_tokens", 500),
@@ -1321,7 +1399,7 @@ mod tests {
         assert_eq!(ns.parent_span_id, "");
         assert_eq!(ns.span_kind, SpanKind::LlmChat);
         assert_eq!(ns.uncached_input_tokens, 10_000);
-        assert_eq!(ns.input_tokens, 16_000); // exclusive -> 10k + 4k + 2k
+        assert_eq!(ns.input_tokens, 16_000);
         assert_eq!(ns.cache_read_tokens, 4_000);
         assert_eq!(ns.cache_write_tokens, 2_000);
         assert_eq!(ns.output_tokens, 500);
